@@ -1,8 +1,25 @@
+
 // Bomma Wheelie online server. PostgreSQL requires pg. Start with: node server.js  (PORT env optional, default 8080)
 // Players send {t:'s',id,d:{...}}; everyone else receives {t:'p',id,d} and {t:'l',id} when someone leaves.
 const http=require('http'),crypto=require('crypto');
 const PORT=process.env.PORT||8080, MAX=64;
 const clients=new Set();
+const OWNER='CheekyFlips', ownerId=OWNER.toLowerCase();
+const look={'һ':'h','ӏ':'i','ι':'i','ı':'i','ł':'i','ϲ':'c','а':'a','в':'b','е':'e','ё':'e','к':'k','м':'m','н':'h','о':'o','р':'p','с':'c','т':'t','у':'y','х':'x','і':'i','ѕ':'s','0':'o','1':'i','l':'i','|':'i','!':'i','5':'s','3':'e'};
+const nameKey=n=>Array.from(String(n).normalize('NFKD').toLowerCase(),c=>look[c]||c).join('').replace(/[^\p{L}\p{N}]/gu,'');
+
+
+function reserved(n){
+ const name=String(n).normalize('NFKC').replace(/[\p{Cc}\p{Cf}\u034f\u115f\u1160\u2800\u3164\uffa0\ufe00-\ufe0f]/gu,'').trim().slice(0,12);
+ return nameKey(name)===nameKey(OWNER)||nameKey(name.replace(/[^\p{L}\p{N}]/gu,''))===nameKey(OWNER);
+}
+function unbind(hash){
+ for(const c of clients)if(c.proof&&(!hash||c.proof===hash)){
+  c.proof=null;c.nick=null;
+  send(c,JSON.stringify({t:'creatorRevoked'}));
+ }
+}
+
 const accounts=(()=>{
 'use strict';
 const crypto=require('node:crypto'), derive=require('node:util').promisify(crypto.scrypt);
@@ -18,7 +35,7 @@ run=async(q,...args)=>(await pool.query(q,args)).rows[0];
 }else if(process.env.BW_SQLITE){
 const db=new (require('node:sqlite').DatabaseSync)(process.env.BW_SQLITE);
 db.exec('PRAGMA journal_mode=WAL');
-run=async(q,...args)=>db.prepare(q.replace(/$\d+/g,'?')).get(...args);
+run=async(q,...args)=>db.prepare(q.replace(/[$][0-9]+/g,'?')).get(...args);
 }else throw Error('Missing storage');
 await run(sql);return run;
 }
@@ -32,7 +49,7 @@ for(const k of ['coins','coinProgress','best','prog','eq','own','promoUsed']){
 if(typeof d[k]!=='string'||d[k].length>16000)throw Error();
 if(['prog','eq','own','promoUsed'].includes(k)){
 const v=JSON.parse(d[k]);
-if(!v||typeof v!=='object'||Array.isArray(v)!==['own','promoUsed'].includes(k)||Object.keys(v).some(x=>['proto','prototype','constructor'].includes(x)))throw Error();
+if(!v||typeof v!=='object'||Array.isArray(v)!==['own','promoUsed'].includes(k)||Object.keys(v).some(x=>[String.fromCharCode(95,95)+'proto'+String.fromCharCode(95,95),'prototype','constructor'].includes(x)))throw Error();
 }
 out[k]=d[k];
 }
@@ -55,7 +72,17 @@ const run=await(pending??=connect().catch(e=>{pending=null;throw e}));
 const now=Date.now(),bad=()=>fail('Войди снова. Возможно, аккаунт открыт на другом устройстве.',401);
 if(auth){
 const name=typeof m.name==='string'?m.name.normalize('NFKC').trim():'',id=name.toLowerCase();
-if(!/^[\p{L}\p{N}-]{1,12}$/u.test(name)||id.replace(/[-]/g,'')==='cheekyflips'||typeof m.password!=='string'||m.password.length<8||m.password.length>128)return fail('Ник до 12 букв или цифр. Пароль от 8 до 128 символов.');
+if(!/^[\p{L}\p{N}_-]{1,12}$/u.test(name)||typeof m.password!=='string'||m.password.length<8||m.password.length>128)return fail('Ник до 12 букв или цифр. Пароль от 8 до 128 символов.');
+if(reserved(name)&&!(id===ownerId&&m.t==='login'))return fail('Этот ник закреплён за создателем.',403);
+if(id===ownerId){
+ const password=process.env.BW_CREATOR_PASSWORD;
+ if(!password||password.length<8||password.length>128)return fail('Вход создателя пока не настроен на сервере.',403);
+ if(!crypto.timingSafeEqual(Buffer.from(digest(m.password)),Buffer.from(digest(password))))return fail('Неверный ник или пароль',401);
+ const token=random(),expires=now+2592000000;
+ const row=await run('INSERT INTO bw_profiles_v2 (id,name,salt,secret,session_id,expires,rev,payload) VALUES ($1,$2,$3,$4,$5,$6,1,$7) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id,expires=excluded.expires RETURNING *',ownerId,OWNER,random(),'env-v1',digest(token),expires,pack(m.data));
+ unbind();
+ return send({name:OWNER,creator:true,token,rev:row.rev,data:JSON.parse(row.payload)});
+}
 const create=m.t==='register',a=create?null:await run('SELECT * FROM bw_profiles_v2 WHERE id=$1',id);
 const salt=a?.salt||random(),token=random(),expires=now+2592000000;
 let hash;
@@ -73,14 +100,24 @@ return send({name:row.name,token,rev:row.rev,data:JSON.parse(row.payload)});
 }
 if(typeof m.token!=='string'||m.token.length!==64)return bad();
 const h=digest(m.token);
-if(m.t==='logout'){await run('UPDATE bw_profiles_v2 SET session_id=NULL WHERE session_id=$1',h);return send({ok:true})}
+if(m.t==='bind'){
+ const c=[...clients].find(x=>x.nonce&&x.nonce===m.nonce);
+ if(!c||!process.env.BW_CREATOR_PASSWORD)return bad();
+ c.nonce=null;
+ const row=await run('SELECT expires FROM bw_profiles_v2 WHERE id=$1 AND session_id=$2 AND expires>$3',ownerId,h,now);
+ if(!row||!clients.has(c))return bad();
+ unbind();c.proof=h;c.until=Number(row.expires);
+ return send({ok:true});
+}
+if(m.t==='logout'){await run('UPDATE bw_profiles_v2 SET session_id=NULL WHERE session_id=$1',h);unbind(h);return send({ok:true})}
 if(m.t==='save'&&Number.isSafeInteger(m.rev)){
 const row=await run('UPDATE bw_profiles_v2 SET payload=$1,rev=rev+1 WHERE session_id=$2 AND expires>$3 AND rev=$4 RETURNING rev',pack(m.data),h,now,m.rev);
 if(row)return send(row);
 }
-const a=await run('SELECT name,rev,payload FROM bw_profiles_v2 WHERE session_id=$1 AND expires>$2',h,now);
+const a=await run('SELECT id,name,rev,payload FROM bw_profiles_v2 WHERE session_id=$1 AND expires>$2',h,now);
 if(!a)return bad();
-if(m.t==='resume')return send({name:a.name,rev:a.rev,data:JSON.parse(a.payload)});
+if(a.id===ownerId&&!process.env.BW_CREATOR_PASSWORD)return bad();
+if(m.t==='resume')return send({creator:a.id===ownerId,name:a.name,rev:a.rev,data:JSON.parse(a.payload)});
 return fail('Версия изменилась. Войди заново для загрузки.',409);
 }catch(e){fail('Проверь данные профиля и настройку базы на сервере',503)}
 };
@@ -96,18 +133,23 @@ function drop(c){if(!clients.delete(c))return;if(c.id){const m=frame(JSON.string
 function onText(c,txt){
 let m;try{m=JSON.parse(txt);}catch(e){return;}
 if(!m)return;
+if(c.proof&&Date.now()>=c.until)unbind(c.proof);
 if(m.t==='chat'&&c.nick&&typeof m.text==='string'){
 const text=m.text.trim().slice(0,180);
 if(!text||Date.now()-(c.chatTime||0)<950)return;
 c.chatTime=Date.now();
-const line=JSON.stringify({t:'chat',name:c.nick,text});
+const line=JSON.stringify({t:'chat',name:c.nick,text,creator:!!c.proof&&c.nick===OWNER});
 for(const o of clients)if(o.socket.writableLength<32768)send(o,line);
 return;
 }
 if(m.t!=='s'||typeof m.id!=='string'||m.id.length>24||typeof m.d!=='object'||!m.d)return;
+if(Array.isArray(m.d)||!m.id||c.id&&c.id!==m.id||!c.id&&[...clients].some(x=>x.id===m.id))return;
+if(reserved(m.d.nm)){
+ if(!c.proof||m.d.nm!==OWNER)return;
+}
 const now=Date.now();if(now-c.last<30)return;c.last=now;c.id=m.id;
 c.nick=typeof m.d.nm==='string'?m.d.nm.slice(0,12):'Игрок';
-const out=frame(JSON.stringify({t:'p',id:m.id,d:m.d}));
+const out=frame(JSON.stringify({t:'p',id:m.id,d:m.d,creator:!!c.proof&&c.nick===OWNER}));
 for(const o of clients)if(o!==c&&!o.socket.destroyed&&o.socket.writable)o.socket.write(out);
 }
 server.on('upgrade',(req,socket)=>{
@@ -117,6 +159,8 @@ const acc=crypto.createHash('sha1').update(key+'258EAFA5-E914-47DA-95CA-C5AB0DC8
 socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+acc+'\r\n\r\n');
 socket.setNoDelay(true);
 const c={socket,id:null,last:0,buf:Buffer.alloc(0),frag:null};clients.add(c);
+c.nonce=crypto.randomBytes(24).toString('hex');
+send(c,JSON.stringify({t:'roomHello',nonce:c.nonce}));
 socket.on('data',d=>{
 c.buf=Buffer.concat([c.buf,d]);if(c.buf.length>1<<16){drop(c);return;}
 for(;;){
@@ -136,3 +180,4 @@ else if(code===1)onText(c,p.toString());
 socket.on('close',()=>drop(c));socket.on('error',()=>drop(c));
 });
 server.listen(PORT,()=>console.log('BommaWheelie port',PORT));
+
